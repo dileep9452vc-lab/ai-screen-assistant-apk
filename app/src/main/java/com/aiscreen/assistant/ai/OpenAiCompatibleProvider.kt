@@ -6,12 +6,10 @@ import com.aiscreen.assistant.domain.StructuredQuestion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 class OpenAiCompatibleProvider : AiProvider {
     override suspend fun solveQuestion(
@@ -21,9 +19,7 @@ class OpenAiCompatibleProvider : AiProvider {
     ): Result<AssistantAnswer> = withContext(Dispatchers.IO) {
         runCatching {
             require(apiKey.isNotBlank()) { "API key is not configured for ${config.provider.displayName}." }
-            val client = OkHttpClient.Builder()
-                .callTimeout(config.timeoutMs, TimeUnit.MILLISECONDS)
-                .build()
+            val client = SharedHttpClient.forTimeout(config.timeoutMs)
 
             val body = JSONObject().apply {
                 put("model", config.model)
@@ -32,7 +28,7 @@ class OpenAiCompatibleProvider : AiProvider {
                 put("response_format", JSONObject().put("type", "json_object"))
                 put("messages", JSONArray().apply {
                     put(JSONObject().put("role", "system").put("content", AiJsonContract.systemPrompt))
-                    put(JSONObject().put("role", "user").put("content", AiJsonContract.buildUserPrompt(question)))
+                    put(JSONObject().put("role", "user").put("content", AiJsonContract.buildUserPrompt(question, config.explanationLanguage)))
                 })
             }
 
@@ -43,16 +39,44 @@ class OpenAiCompatibleProvider : AiProvider {
                 .post(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
 
-            client.newCall(request).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) error("HTTP ${res.code}: ${raw.take(240)}")
-                val text = JSONObject(raw)
-                    .getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-                AiJsonContract.parseAndValidate(text, config.confidenceThreshold)
+            SharedHttpClient.retryOnceOnTransient {
+                client.newCall(request).execute().use { res ->
+                    val raw = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) error("HTTP ${res.code}: ${raw.take(200)}")
+                    val text = JSONObject(raw)
+                        .getJSONArray("choices")
+                        .getJSONObject(0)
+                        .getJSONObject("message")
+                        .getString("content")
+                    AiJsonContract.parseAndValidate(text, config.confidenceThreshold)
+                }
             }
         }
     }
+
+    override suspend fun testConnection(config: AiConfig, apiKey: String): Result<Long> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(apiKey.isNotBlank()) { "Enter an API key first." }
+                val started = System.currentTimeMillis()
+                val client = SharedHttpClient.forTimeout(12_000L)
+                val body = JSONObject().apply {
+                    put("model", config.model)
+                    put("max_tokens", 8)
+                    put("messages", JSONArray().put(
+                        JSONObject().put("role", "user").put("content", "Reply OK")
+                    ))
+                }
+                val request = Request.Builder()
+                    .url("${config.baseUrl.trimEnd('/')}/chat/completions")
+                    .header("Authorization", "Bearer $apiKey")
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                client.newCall(request).execute().use { res ->
+                    if (!res.isSuccessful) error("HTTP ${res.code}: ${res.body?.string().orEmpty().take(160)}")
+                    System.currentTimeMillis() - started
+                }
+            }
+        }
 }

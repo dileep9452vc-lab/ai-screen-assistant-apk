@@ -2,8 +2,14 @@ package com.aiscreen.assistant.ai
 
 import com.aiscreen.assistant.domain.AiConfig
 import com.aiscreen.assistant.domain.AssistantAnswer
+import com.aiscreen.assistant.domain.ExplanationLanguage
 import com.aiscreen.assistant.domain.StructuredQuestion
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 interface AiProvider {
     suspend fun solveQuestion(
@@ -11,6 +17,42 @@ interface AiProvider {
         config: AiConfig,
         apiKey: String
     ): Result<AssistantAnswer>
+
+    suspend fun testConnection(
+        config: AiConfig,
+        apiKey: String
+    ): Result<Long>
+}
+
+object SharedHttpClient {
+    val instance: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(5, 3, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    fun forTimeout(timeoutMs: Long): OkHttpClient =
+        instance.newBuilder()
+            .callTimeout(timeoutMs.coerceIn(3_000L, 45_000L), TimeUnit.MILLISECONDS)
+            .build()
+
+    suspend fun <T> retryOnceOnTransient(block: suspend () -> T): T {
+        return try {
+            block()
+        } catch (e: IOException) {
+            delay(350L)
+            block()
+        } catch (e: IllegalStateException) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("HTTP 5") || msg.contains("HTTP 429")) {
+                delay(450L)
+                block()
+            } else {
+                throw e
+            }
+        }
+    }
 }
 
 object AiJsonContract {
@@ -20,23 +62,22 @@ object AiJsonContract {
     }
 
     val systemPrompt = """
-        You are a concise, accurate educational screen assistant.
-        Analyze the extracted question and options.
-        Return ONLY valid JSON matching this schema:
-        {
-          "question": "cleaned question text",
-          "detected_options": {"A": "...", "B": "...", "C": "...", "D": "..."},
-          "suggested_answer": "A|B|C|D or short answer or UNCERTAIN",
-          "answer_text": "exact text of the correct option",
-          "confidence": 0.0 to 1.0,
-          "explanation": "one short sentence explaining the answer",
-          "is_uncertain": false
-        }
-        If the question or options are ambiguous or incomplete, set suggested_answer to "UNCERTAIN" and is_uncertain to true.
+        Educational MCQ assistant. Analyze the question and options.
+        Return ONLY valid JSON:
+        {"question":"...","detected_options":{"A":"...","B":"...","C":"...","D":"..."},"suggested_answer":"A|B|C|D|UNCERTAIN","answer_text":"...","confidence":0.0,"explanation":"one short sentence","is_uncertain":false}
+        If ambiguous or incomplete, set suggested_answer="UNCERTAIN" and is_uncertain=true.
     """.trimIndent()
 
-    fun buildUserPrompt(q: StructuredQuestion): String = buildString {
+    fun buildUserPrompt(
+        q: StructuredQuestion,
+        explanationLanguage: ExplanationLanguage = ExplanationLanguage.AUTO
+    ): String = buildString {
         appendLine("Language: ${q.language}")
+        when (explanationLanguage) {
+            ExplanationLanguage.HINDI -> appendLine("Write explanation in simple Hindi.")
+            ExplanationLanguage.ENGLISH -> appendLine("Write explanation in simple English.")
+            ExplanationLanguage.AUTO -> Unit
+        }
         appendLine("Question: ${q.question}")
         if (q.detectedOptions.isNotEmpty()) {
             appendLine("Options:")

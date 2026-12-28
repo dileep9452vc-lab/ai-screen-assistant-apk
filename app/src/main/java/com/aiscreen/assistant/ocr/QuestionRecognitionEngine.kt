@@ -7,6 +7,8 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -24,10 +26,12 @@ class QuestionRecognitionEngine {
         val rawText = when (mode) {
             OcrLanguageMode.ENGLISH -> runRecognizer(latinRecognizer, image)
             OcrLanguageMode.HINDI -> runRecognizer(devanagariRecognizer, image)
-            OcrLanguageMode.AUTO, OcrLanguageMode.BILINGUAL -> {
-                val latin = runRecognizer(latinRecognizer, image)
-                val dev = runRecognizer(devanagariRecognizer, image)
-                if (DEVANAGARI_REGEX.containsMatchIn(dev) && dev.length >= latin.length * 0.6) dev else latin
+            OcrLanguageMode.AUTO, OcrLanguageMode.BILINGUAL -> coroutineScope {
+                val latinJob = async { runRecognizer(latinRecognizer, image) }
+                val devJob = async { runRecognizer(devanagariRecognizer, image) }
+                val latin = latinJob.await()
+                val dev = devJob.await()
+                if (DEVANAGARI_REGEX.containsMatchIn(dev) && dev.length >= latin.length * 0.55) dev else latin
             }
         }
         return parseStructuredQuestion(rawText)
@@ -41,15 +45,20 @@ class QuestionRecognitionEngine {
         val options = linkedMapOf<String, String>()
         var readingOptions = false
 
-        for (line in lines) {
-            val match = OPTION_REGEX.find(line)
-            if (match != null) {
-                readingOptions = true
-                val rawKey = match.groupValues[1].uppercase()
-                val key = HINDI_OPTION_MAP[match.groupValues[1]] ?: HINDI_OPTION_MAP[rawKey] ?: rawKey
-                options[key] = match.groupValues[2].trim()
-            } else if (!readingOptions) {
-                questionLines.add(line)
+        for (rawLine in lines) {
+            // Support inline multi-column options like "A. 10  B. 20  C. 30  D. 40"
+            val inlineParts = INLINE_OPTION_SPLIT.split(rawLine).map { it.trim() }.filter { it.isNotEmpty() }
+            val segments = if (inlineParts.size >= 2 && inlineParts.all { OPTION_REGEX.containsMatchIn(it) }) inlineParts else listOf(rawLine)
+            for (line in segments) {
+                val match = OPTION_REGEX.find(line)
+                if (match != null) {
+                    readingOptions = true
+                    val rawKey = match.groupValues[1].uppercase()
+                    val key = HINDI_OPTION_MAP[match.groupValues[1]] ?: HINDI_OPTION_MAP[rawKey] ?: rawKey
+                    options[key] = match.groupValues[2].trim()
+                } else if (!readingOptions) {
+                    questionLines.add(line)
+                }
             }
         }
 
@@ -104,6 +113,7 @@ class QuestionRecognitionEngine {
         private val MATH_REGEX = Regex("[=×÷√π∑∫^≤≥≠±]|(\\d+\\s*[+\\-*/×÷]\\s*\\d+)")
         private val QUESTION_PREFIX = Regex("^(?:q(?:uestion)?\\s*[.#:]?\\s*\\d*[).:-]?\\s*|प्रश्न\\s*\\d*[:.)-]?\\s*)", RegexOption.IGNORE_CASE)
         private val OPTION_REGEX = Regex("^[(\\[]?([A-D]|[1-4]|क|ख|ग|घ)[)\\].:-]\\s+(.+)$", RegexOption.IGNORE_CASE)
+        private val INLINE_OPTION_SPLIT = Regex("\\s{2,}(?=[(\\[]?(?:[A-D]|[1-4]|क|ख|ग|घ)[)\\].:-]\\s+)", RegexOption.IGNORE_CASE)
         private val HINDI_OPTION_MAP = mapOf(
             "क" to "A", "ख" to "B", "ग" to "C", "घ" to "D",
             "1" to "A", "2" to "B", "3" to "C", "4" to "D"
